@@ -19,7 +19,7 @@
 
 ## 启用与运行
 
-将项目推送到 GitHub 仓库的 `main`，在 **Settings → Pages → Build and deployment** 中将 **Source** 设为 **GitHub Actions**。工作流直接访问公开数据，无需配置额度源密钥。可在 **Actions → Publish QDII Pages → Run workflow** 手动触发。默认每天北京时间约 10:17 运行，推送到 `main` 也会触发。只有核验与 HTML 构建成功才部署。 [GitHub Pages 自定义工作流文档](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages)
+将项目推送到 GitHub 仓库的 `main`，在 **Settings → Pages → Build and deployment** 中将 **Source** 设为 **GitHub Actions**。工作流直接访问公开数据，无需配置额度源密钥。可在 **Actions → Update QDII and deploy Pages → Run workflow** 手动触发。默认每天北京时间约 10:17 运行，推送到 `main` 也会触发。只有核验与 HTML 构建成功才部署。 [GitHub Pages 自定义工作流文档](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages)
 
 ## 补充渠道公告与范围复核
 

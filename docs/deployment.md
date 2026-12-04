@@ -8,7 +8,7 @@ Actions 恢复状态 → 按交易日采集 → 保存状态与原始响应 → 
 
 状态包包含 SQLite 一致性备份、市值/境外参考快照、每只基金最近净值或已实现收益原件，以及防守资产的现金分红明细，确保恢复后仍能重建收益。旧状态包会在目录成功更新后回补防守资产历史。完整采集原件按月保存到 `market-raw-YYYY-MM` Release，每次采集新增独立压缩包。源码分支不提交日常数据库更新。Release 数据与源码可见性一致。本项目只允许公开行情。
 
-迁移前完整历史原件已复制到本地 raw/market/qdii，旧 finance 原件仍保留。启动包只包含运行所需的最近净值原件，不代表所有历史原始响应；如需云端保留迁移前完整原件，可手动压缩该目录并上传到归档 Release。
+启动包只包含运行所需的最近净值原件，不代表所有历史原始响应；如需在云端保留本地 `raw/market/qdii` 中的完整历史原件，可手动压缩该目录并上传到归档 Release。
 
 ## 调度与失败
 
@@ -26,12 +26,12 @@ Actions 恢复状态 → 按交易日采集 → 保存状态与原始响应 → 
 
 Pages 必须先在 Settings 中选择 GitHub Actions 作为发布源。上传 Pages 制品后等待 60 秒再部署，为 GitHub 的制品查询留出同步时间。若部署仍报找不到制品，用 **Run workflow** 发起新运行，以免旧运行重跑时产生同名制品。
 
-## 本机任务迁移
+## 本机定时任务与网页服务
 
-原 finance 的 macOS 本地定时任务与网页服务迁移到本项目路径，继续使用8876端口。在云端部署成功后，可按需停用本地每日采集，避免重复采集：
+本项目也支持通过 macOS 本地定时任务采集数据，并在 8876 端口运行本地网页服务。在云端部署成功后，如无需重复采集，可停用本地每日采集任务：
 
 ```bash
 launchctl bootout gui/$(id -u)/local.finance.qdii-update
 ```
 
-网页服务可以继续作为本地离线查看方式。重新安装命令仍为 python3 scripts/qdii_market.py install-schedule / install-service --port 8876。
+本地网页服务可以继续作为离线查看方式。安装或重新安装命令为 `python3 scripts/qdii_market.py install-schedule` 和 `python3 scripts/qdii_market.py install-service --port 8876`。

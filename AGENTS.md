@@ -1,6 +1,6 @@
 # QDII
 
-本项目整合原 `qdii-observatory`（场内ETF）与 `qdii-fund`（场外支付宝基金），只处理公开市场数据，不引入个人持仓、账单、账号或资产报告。
+本项目为公开美股 QDII 市场数据看板，包含场内 ETF 与场外支付宝基金两个模块，只处理公开市场数据，不引入个人持仓、账单、账号或资产报告。
 
 - Python 3.12 标准库、SQLite、原生 JavaScript，无前端构建依赖；场外页面渲染使用 Pandoc 与 Poppler (`pdftotext`)
 - 场内 ETF 数据口径与交易日规则见 `docs/qdii-market-data.md`；部署与持久化见 `docs/deployment.md`

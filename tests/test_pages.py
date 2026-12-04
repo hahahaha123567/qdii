@@ -1,4 +1,6 @@
+import io
 import json
+from contextlib import redirect_stderr
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -189,3 +191,84 @@ class PagesTest(TestCase):
             self.assertEqual(charts['XNDX']['benchmark'][-1][0], days[-1].isoformat())
             self.assertRegex(page, r'`027001` \| 20 \| 美国上市股票 96.00% \| 正式指数跟踪 \| 2026-10-27 \| [+-]\d')
             self.assertIn(days[-1].isoformat(), page)
+
+    def test_fetch_uses_60s_timeout_for_large_files(self):
+        observed = []
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'ok'
+
+        def fake_urlopen(request, timeout):
+            observed.append((request.full_url, timeout))
+            return FakeResponse()
+
+        with patch.object(build, 'urlopen', side_effect=fake_urlopen):
+            build.fetch(analytics.NASDAQ)
+            build.fetch(analytics.ECB)
+            build.fetch(analytics.REPORT_PDF.format(identifier='AN123'), binary=True)
+            build.fetch(build.DIRECTORY)
+            build.fetch(build.ANT.format(code='019305'))
+
+        self.assertEqual([timeout for _, timeout in observed], [60, 60, 60, 60, 20])
+
+    def test_load_benchmarks_error_includes_source_name_and_url(self):
+        def fake_fetch(url, *, binary=False):
+            if 'SP500TR' in url:
+                return '{}'
+            if 'NASDAQXNDX' in url:
+                raise TimeoutError('The read operation timed out')
+            raise AssertionError(f'unexpected url: {url}')
+
+        with TemporaryDirectory() as temp:
+            with self.assertRaises(RuntimeError) as context:
+                analytics.load_benchmarks(Path(temp), date(2026, 12, 4), fake_fetch)
+        message = str(context.exception)
+        self.assertIn('纳斯达克100总回报指数', message)
+        self.assertIn(analytics.NASDAQ, message)
+        self.assertIn('The read operation timed out', message)
+
+    def test_refresh_rows_continues_when_benchmarks_fail(self):
+        groups = {
+            '标普 500 候选': [
+                ['标普 500', '[博时标普500](https://example.org/old.pdf)', '`019305`', '10', '旧持仓'],
+            ],
+        }
+        previous = {
+            '019305': analytics.Disclosure(
+                '2026-10-27', '2026-10-27', '美国上市股票 95.00%', 'SP500TR', '正式指数跟踪',
+                'https://pdf.dfcfw.com/pdf/H2_AN202610279876543210_1.pdf',
+            ),
+        }
+
+        def fake_fetch(url, *, binary=False):
+            if 'SP500TR' in url:
+                raise TimeoutError('The read operation timed out')
+            if url == analytics.ANNOUNCEMENTS.format(code='019305'):
+                return json.dumps({'ErrCode': 0, 'Data': [
+                    {'FUNDCODE': '019305', 'TITLE': '2026年第3季度报告', 'ATTACHTYPE': '0',
+                     'PUBLISHDATEDesc': '2026-10-27', 'ID': 'AN202610279876543210'},
+                ]})
+            raise AssertionError(f'unexpected url: {url}')
+
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            rows, errors, updated, chart_data = analytics.refresh_rows(
+                groups, build.CANDIDATE_SECTIONS, date(2026, 12, 4), fake_fetch, 2, previous,
+            )
+        self.assertIn('基准数据获取失败', stderr.getvalue())
+        self.assertIn('标普500总回报指数', stderr.getvalue())
+        self.assertIn('finance.yahoo.com', stderr.getvalue())
+        self.assertEqual(errors, {})
+        self.assertEqual(chart_data, {})
+        self.assertEqual(len(rows['标普 500 候选']), 1)
+        row = rows['标普 500 候选'][0]
+        self.assertEqual(row[4], '美国上市股票 95.00%')
+        self.assertEqual(row[7:12], ['—', '—', '—', '—', '—'])
+        self.assertIn('019305', updated)

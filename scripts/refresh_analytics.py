@@ -2,6 +2,7 @@ import json
 import math
 import re
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
@@ -133,21 +134,41 @@ def refresh_disclosure(code, as_of, fetch, previous):
 
 def load_benchmarks(snapshot, as_of, fetch, shared_dir=None):
     end = int(datetime.combine(as_of + timedelta(days=1), time(), tzinfo=timezone.utc).timestamp())
+    last_sp500_error = None
+    last_sp500_url = None
     for host in ('query1', 'query2'):
+        url = SP500.format(host=host, end=end)
         try:
-            sp500 = fetch(SP500.format(host=host, end=end))
+            sp500 = fetch(url)
             break
-        except OSError:
-            if host == 'query2':
-                raise
+        except (ValueError, KeyError, TypeError, OSError) as error:
+            last_sp500_error = error
+            last_sp500_url = url
+    else:
+        raise RuntimeError(
+            f'标普500总回报指数（{last_sp500_url}）获取失败：{last_sp500_error}'
+        ) from last_sp500_error
     (snapshot / 'SP500TR.json').write_text(sp500, encoding='utf-8')
-    (snapshot / 'NASDAQXNDX.csv').write_text(fetch(NASDAQ), encoding='utf-8')
+
+    try:
+        nasdaq_csv = fetch(NASDAQ)
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        raise RuntimeError(f'纳斯达克100总回报指数（{NASDAQ}）获取失败：{error}') from error
+    (snapshot / 'NASDAQXNDX.csv').write_text(nasdaq_csv, encoding='utf-8')
+
     ecb_xml = read_shared_source(shared_dir, 'ecb_fx.xml', expected_date=as_of)
     if ecb_xml is None:
-        ecb_xml = fetch(ECB)
+        try:
+            ecb_xml = fetch(ECB)
+        except (ValueError, KeyError, TypeError, OSError) as error:
+            raise RuntimeError(f'欧洲央行参考汇率（{ECB}）获取失败：{error}') from error
         save_shared_source(shared_dir, 'ecb_fx.xml', ecb_xml, as_of)
     (snapshot / 'ecb_fx.xml').write_text(ecb_xml, encoding='utf-8')
-    history = benchmark_histories(snapshot)
+
+    try:
+        history = benchmark_histories(snapshot)
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        raise RuntimeError(f'基准数据解析失败（SP500TR / NASDAQXNDX / ECB）：{error}') from error
     benchmarks = {symbol: prices for symbol, (prices, _) in history.items()}
     calendar = sorted(set.union(*(days for _, days in history.values())))
     common = set.intersection(*(set(prices) for prices in benchmarks.values()))
@@ -167,7 +188,12 @@ def refresh_rows(groups, candidate_sections, as_of, fetch, workers, previous, sh
     candidate_count = sum(section in candidate_sections for section, _ in jobs)
     with TemporaryDirectory() as temporary, ThreadPoolExecutor(max_workers=workers) as pool:
         snapshot = Path(temporary)
-        market = load_benchmarks(snapshot, as_of, fetch, shared_dir=shared_dir) if candidate_count else None
+        market = None
+        if candidate_count:
+            try:
+                market = load_benchmarks(snapshot, as_of, fetch, shared_dir=shared_dir)
+            except (ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
+                print(f'基准数据获取失败，将跳过净值跟踪指标与收益图并继续后续流程：{error}', file=sys.stderr)
 
         def refresh(job):
             section, original = job
@@ -196,25 +222,26 @@ def refresh_rows(groups, candidate_sections, as_of, fetch, workers, previous, sh
             error_year = None
             calculated = False
             history = []
-            try:
-                (snapshot / f'{code}.js').write_text(
-                    fetch(NET_VALUES.format(code=code, date=as_of)), encoding='utf-8')
-                (snapshot / f'{code}-actions.html').write_text(
-                    fetch(FUND_ACTIONS.format(code=code)), encoding='utf-8')
-                nav = nav_history(snapshot, code)
-                benchmarks, common, calendar = market
-                days = common & nav.keys()
-                if not days:
-                    raise ValueError('没有共同估值日')
-                end = max(days)
-                history = [[day.isoformat(), round(nav[day], 8)] for day in sorted(days)]
-                target, comparisons, error_year = fund_comparison(
-                    nav, benchmarks, common, calendar, end, target)
-                section = f'{BENCHMARKS[target]} 候选'
-                valuation = end.isoformat()
-                calculated = True
-            except (ValueError, KeyError, TypeError, OSError) as error:
-                failures.append(f'净值指标：{error}')
+            if market is not None:
+                try:
+                    (snapshot / f'{code}.js').write_text(
+                        fetch(NET_VALUES.format(code=code, date=as_of)), encoding='utf-8')
+                    (snapshot / f'{code}-actions.html').write_text(
+                        fetch(FUND_ACTIONS.format(code=code)), encoding='utf-8')
+                    nav = nav_history(snapshot, code)
+                    benchmarks, common, calendar = market
+                    days = common & nav.keys()
+                    if not days:
+                        raise ValueError('没有共同估值日')
+                    end = max(days)
+                    history = [[day.isoformat(), round(nav[day], 8)] for day in sorted(days)]
+                    target, comparisons, error_year = fund_comparison(
+                        nav, benchmarks, common, calendar, end, target)
+                    section = f'{BENCHMARKS[target]} 候选'
+                    valuation = end.isoformat()
+                    calculated = True
+                except (ValueError, KeyError, TypeError, OSError) as error:
+                    failures.append(f'净值指标：{error}')
             rank = (method not in ('ETF 联接', '正式指数跟踪'),
                     error_year if error_year is not None else math.inf)
             return (code, section, row + [method, published, *comparisons, valuation],
@@ -234,7 +261,7 @@ def refresh_rows(groups, candidate_sections, as_of, fetch, workers, previous, sh
                 errors[row[2]] = failures
     if not disclosure_count:
         raise ValueError('所有已核验基金的持仓刷新均失败')
-    if candidate_count and not performance_count:
+    if market is not None and candidate_count and not performance_count:
         raise ValueError('所有指数候选的净值指标重算均失败')
     rows = {
         section: [row for _, row in sorted(entries, key=lambda entry: entry[0])]

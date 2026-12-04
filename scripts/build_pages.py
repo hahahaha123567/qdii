@@ -50,14 +50,31 @@ class Report:
     headings: dict
 
 
-def fetch(url, *, binary=False):
+DEFAULT_TIMEOUT = 20
+LARGE_FILE_TIMEOUT = 60
+LARGE_FILE_HOSTS = {
+    'query1.finance.yahoo.com',
+    'query2.finance.yahoo.com',
+    'fred.stlouisfed.org',
+    'www.ecb.europa.eu',
+    'pdf.dfcfw.com',
+}
+LARGE_FILE_URLS = {DIRECTORY, MARKET}
+
+
+def fetch(url, *, binary=False, timeout=None):
     headers = {'User-Agent': 'Mozilla/5.0', 'Cache-Control': 'no-cache'}
-    if urlsplit(url).hostname == 'api.fund.eastmoney.com':
+    host = urlsplit(url).hostname
+    if host == 'api.fund.eastmoney.com':
         headers['Referer'] = 'https://fundf10.eastmoney.com/'
+    if timeout is None:
+        timeout = (LARGE_FILE_TIMEOUT
+                   if binary or host in LARGE_FILE_HOSTS or url in LARGE_FILE_URLS
+                   else DEFAULT_TIMEOUT)
     request = Request(url, headers=headers)
     for attempt in range(3):
         try:
-            with urlopen(request, timeout=20) as response:
+            with urlopen(request, timeout=timeout) as response:
                 content = response.read()
                 return content if binary else content.decode('utf-8-sig')
         except HTTPError as error:
@@ -383,7 +400,7 @@ def main():
             selected, CANDIDATE_SECTIONS, started.date(), fetch, args.workers, previous,
             shared_dir=args.shared_dir,
         )
-    except (ValueError, KeyError, TypeError, OSError) as error:
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
         raise SystemExit(f'刷新持仓及跟踪指标失败：{error}') from error
     for codes, reasons in errors.items():
         print(f'{codes} ' + '；'.join(reasons), file=sys.stderr)

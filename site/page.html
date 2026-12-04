@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="$lang$">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>$pagetitle$</title>
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg">
+$for(css)$
+  <link rel="stylesheet" href="$css$">
+$endfor$
+  <script src="table-columns.js" defer></script>
+$if(return-charts)$
+  <script src="returns-data.js" defer></script>
+  <script src="return-charts.js" defer></script>
+$endif$
+</head>
+<body>
+  <header>
+    <div>
+      <nav class="page-switch" aria-label="页面切换"><a href="../" class="page-switch-btn">场内ETF</a><a href="./" class="page-switch-btn active" aria-current="page">场外支付宝基金</a></nav>
+      <p class="eyebrow">QDII / ALIPAY OTC FUNDS</p>
+$if(page-heading)$
+      <h1 id="$page-heading-id$">$page-heading$</h1>
+$else$
+      <h1>场外支付宝基金</h1>
+$endif$
+    </div>
+$if(return-charts)$
+    <div class="toolbar">
+      <label for="return-period">时间范围
+        <select id="return-period">
+          <option value="7">近 1 周</option>
+          <option value="30">近 1 月</option>
+          <option value="90">近 3 月</option>
+          <option value="180">近 6 月</option>
+          <option value="365" selected>近 1 年</option>
+          <option value="1095">近 3 年</option>
+          <option value="1825">近 5 年</option>
+          <option value="3650">近 10 年</option>
+          <option value="0">全部历史</option>
+        </select>
+      </label>
+    </div>
+$endif$
+  </header>
+  <div class="page-body">
+$if(toc)$
+    <nav id="TOC" aria-label="目录">
+      <p class="toc-title">目录</p>
+$table-of-contents$
+    </nav>
+$endif$
+    <main>
+$if(return-charts)$
+      <section class="return-charts" aria-labelledby="return-title">
+        <div class="group-heading">
+          <h2 id="return-title">累计收益走势 <span>TOTAL RETURN · CNY</span></h2>
+          <p class="section-caption">人民币口径，含分红再投资；每条曲线从区间内首个有效估值日 0% 起算</p>
+        </div>
+        <div class="return-grid">
+          <article class="return-card" data-return-index="SP500TR" aria-labelledby="sp-return-title">
+            <div class="chart-heading">
+              <h3 id="sp-return-title">标普500候选 · 累计收益</h3>
+              <span>起点 0% · 含分红再投资</span>
+            </div>
+            <div class="return-plot">
+              <canvas role="img" aria-label="标普500候选与标普500指数的累计收益走势"></canvas>
+              <div class="return-crosshair" hidden aria-hidden="true"></div>
+              <div class="return-tooltip" hidden><time></time><dl></dl></div>
+            </div>
+            <p class="return-status" aria-live="polite"></p>
+            <fieldset><legend>选择标普500标的</legend><div class="return-options"></div></fieldset>
+          </article>
+          <article class="return-card" data-return-index="XNDX" aria-labelledby="ndx-return-title">
+            <div class="chart-heading">
+              <h3 id="ndx-return-title">纳指100候选 · 累计收益</h3>
+              <span>起点 0% · 含分红再投资</span>
+            </div>
+            <div class="return-plot">
+              <canvas role="img" aria-label="纳指100候选与纳斯达克100指数的累计收益走势"></canvas>
+              <div class="return-crosshair" hidden aria-hidden="true"></div>
+              <div class="return-tooltip" hidden><time></time><dl></dl></div>
+            </div>
+            <p class="return-status" aria-live="polite"></p>
+            <fieldset><legend>选择纳指100标的</legend><div class="return-options"></div></fieldset>
+          </article>
+        </div>
+      </section>
+$endif$
+      <div class="report-content">
+$body$
+      </div>
+      <footer>来源：蚂蚁基金公开页 / 天天基金 / 管理人定期报告 / Yahoo Finance / FRED / 欧洲央行 · 额度与买入条件以支付宝实际买入页为准。</footer>
+    </main>
+  </div>
+</body>
+</html>

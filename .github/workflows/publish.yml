@@ -1,0 +1,163 @@
+name: Update QDII and deploy Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    # 北京时间 07:35：覆盖前一日 A 股及刚收盘的美股（场内 ETF + 共用底层数据）
+    - cron: '35 23 * * *'
+    # 北京时间 10:17：刷新场外支付宝基金额度、持仓披露与净值指标
+    - cron: '17 2 * * *'
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  check:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check behavior
+        run: |
+          python -m unittest discover -s tests
+          node --test tests/*.test.mjs
+
+  publish:
+    needs: check
+    if: ${{ !cancelled() && (github.event_name != 'push' || needs.check.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: qdii-publish
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install static renderer and PDF extractor
+        run: sudo apt-get update -q && sudo apt-get install -y pandoc poppler-utils
+      - name: Check trading calendars
+        id: calendar
+        if: github.event_name != 'push'
+        run: |
+          market_date=$(python scripts/qdii_market.py daily-market-date)
+          echo "market_date=$market_date" >> "$GITHUB_OUTPUT"
+          if [[ -z "$market_date" ]]; then
+            echo '前一日中美市场均休市'
+          else
+            echo "目标交易日：$market_date"
+          fi
+      - name: Restore durable state
+        id: restore
+        shell: bash
+        run: |
+          if gh release view market-state --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release download market-state --repo "$GITHUB_REPOSITORY" --pattern state.tar.gz --dir /tmp/qdii-state
+            python scripts/site.py restore /tmp/qdii-state/state.tar.gz
+          else
+            # 区分首次部署与 API/权限错误，后者应停止
+            gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > /tmp/releases.json
+            python -c 'import json; assert not any(r["tag_name"] == "market-state" for r in json.load(open("/tmp/releases.json")))'
+            python scripts/site.py restore seed/state.tar.gz
+          fi
+      - name: Collect exchange ETF market data
+        id: update
+        if: steps.calendar.outputs.market_date != ''
+        continue-on-error: true
+        env:
+          MARKET_DATE: ${{ steps.calendar.outputs.market_date }}
+        run: |
+          status=0
+          python scripts/qdii_market.py update --market-date "$MARKET_DATE" --distinguish-timeouts || status=$?
+          if [[ "$status" == 75 ]]; then
+            echo 'upstream_timeout=true' >> "$GITHUB_OUTPUT"
+          else
+            exit "$status"
+          fi
+      - name: Persist state
+        if: steps.calendar.outputs.market_date != ''
+        run: |
+          python scripts/site.py pack /tmp/state.tar.gz
+          if ! gh release view market-state --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create market-state --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'Market state' --notes 'Rolling public market state for scheduled updates. Do not delete.' --prerelease
+          fi
+          gh release upload market-state /tmp/state.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Persist upstream archive
+        if: ${{ !cancelled() && (steps.update.outcome == 'success' || steps.update.outcome == 'failure') }}
+        run: |
+          tag="market-raw-$(date -u +%Y-%m)"
+          tar -czf "/tmp/upstream-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz" -C raw/market/qdii .
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" --notes 'Immutable upstream response batches.' --prerelease
+          fi
+          gh release upload "$tag" "/tmp/upstream-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz" --repo "$GITHUB_REPOSITORY"
+      - name: Preserve published site on collection failure
+        if: steps.update.outcome == 'failure'
+        run: |
+          echo '场内行情采集失败；状态已保留用于补采，线上继续使用上一版。'
+          exit 1
+      - name: Warn and skip publishing on upstream timeout
+        if: steps.update.outputs.upstream_timeout == 'true'
+        run: echo '::warning::第三方查询重试后仍超时。已保存采集状态和原始响应，本次跳过发布。'
+      - name: Restore parsed fund holdings
+        id: holdings-cache
+        if: steps.restore.outcome == 'success' && steps.update.outputs.upstream_timeout != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/qdii/holdings.json
+          key: qdii-holdings-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: qdii-holdings-v1-
+      - name: Refresh Alipay OTC QDII quotas, holdings and tracking metrics
+        id: fund_refresh
+        if: steps.restore.outcome == 'success' && steps.update.outputs.upstream_timeout != 'true'
+        run: |
+          python3 scripts/build_pages.py \
+            --output "${RUNNER_TEMP}/qdii/report.md" \
+            --holdings-cache "${RUNNER_TEMP}/qdii/holdings.json" \
+            --returns-output "${RUNNER_TEMP}/qdii/returns-data.js" \
+            --shared-dir data/shared
+      - name: Save parsed fund holdings
+        if: steps.fund_refresh.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/qdii/holdings.json
+          key: ${{ steps.holdings-cache.outputs.cache-primary-key }}
+      - name: Build unified static site
+        id: build
+        if: steps.fund_refresh.outcome == 'success'
+        run: |
+          python scripts/site.py build dist \
+            --fund-report "${RUNNER_TEMP}/qdii/report.md" \
+            --fund-returns "${RUNNER_TEMP}/qdii/returns-data.js"
+      - uses: actions/configure-pages@v5
+        if: steps.build.outcome == 'success'
+      - uses: actions/upload-pages-artifact@v3
+        id: pages_artifact
+        if: steps.build.outcome == 'success'
+        with:
+          path: dist
+      - name: Wait for Pages artifact visibility
+        if: steps.pages_artifact.outcome == 'success'
+        run: sleep 60
+      - name: Deploy Pages
+        id: deployment
+        if: steps.pages_artifact.outcome == 'success'
+        uses: actions/deploy-pages@v4

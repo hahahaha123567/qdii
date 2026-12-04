@@ -1,0 +1,9 @@
+data/processed/
+data/shared/
+raw/
+dist/
+_site/
+exports/.tmp/
+__pycache__/
+*.pyc
+.DS_Store

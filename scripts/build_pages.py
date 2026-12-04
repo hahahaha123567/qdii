@@ -9,7 +9,7 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
@@ -56,22 +56,27 @@ LARGE_FILE_HOSTS = {
     'query1.finance.yahoo.com',
     'query2.finance.yahoo.com',
     'fred.stlouisfed.org',
+    'indexes.nasdaqomx.com',
     'www.ecb.europa.eu',
     'pdf.dfcfw.com',
 }
 LARGE_FILE_URLS = {DIRECTORY, MARKET}
 
 
-def fetch(url, *, binary=False, timeout=None):
+def fetch(url, *, binary=False, timeout=None, data=None):
     headers = {'User-Agent': 'Mozilla/5.0', 'Cache-Control': 'no-cache'}
     host = urlsplit(url).hostname
     if host == 'api.fund.eastmoney.com':
         headers['Referer'] = 'https://fundf10.eastmoney.com/'
+    body = None
+    if data is not None:
+        body = urlencode(data).encode('utf-8') if isinstance(data, dict) else data
+        headers['Content-Type'] = 'application/x-www-form-urlencoded'
     if timeout is None:
         timeout = (LARGE_FILE_TIMEOUT
                    if binary or host in LARGE_FILE_HOSTS or url in LARGE_FILE_URLS
                    else DEFAULT_TIMEOUT)
-    request = Request(url, headers=headers)
+    request = Request(url, data=body, headers=headers)
     for attempt in range(3):
         try:
             with urlopen(request, timeout=timeout) as response:

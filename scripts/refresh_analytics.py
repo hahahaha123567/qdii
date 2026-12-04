@@ -23,6 +23,7 @@ NET_VALUES = 'https://fund.eastmoney.com/pingzhongdata/{code}.js?asof={date}'
 FUND_ACTIONS = 'https://fundf10.eastmoney.com/fhsp_{code}.html'
 SP500 = ('https://{host}.finance.yahoo.com/v8/finance/chart/%5ESP500TR'
          '?period1=915148800&period2={end}&interval=1d')
+NASDAQ_OFFICIAL = 'https://indexes.nasdaqomx.com/Index/HistoryData'
 NASDAQ = 'https://fred.stlouisfed.org/graph/fredgraph.csv?id=NASDAQXNDX'
 ECB = ECB_FX_URL
 SECTION = re.compile(r'^[ \t]*\d+\.\d+(?:\.\d+)*[ \t]+([\u4e00-\u9fff].*)$', re.M)
@@ -132,6 +133,41 @@ def refresh_disclosure(code, as_of, fetch, previous):
     return Disclosure(published.isoformat(), report_date.isoformat(), holdings, target, method, url)
 
 
+def nasdaq_official_csv(payload):
+    data = json.loads(payload)
+    rows = [
+        (entry['TimeStamp'][:10], entry['Value'])
+        for entry in data.get('aaData') or []
+        if entry.get('TimeStamp') and entry.get('Value') is not None
+    ]
+    if not rows:
+        raise ValueError('Nasdaq 官方接口未返回有效 XNDX 历史数据')
+    rows.sort(key=lambda item: item[0])
+    return 'observation_date,NASDAQXNDX\n' + '\n'.join(f'{day},{value}' for day, value in rows) + '\n'
+
+
+def fetch_nasdaq_csv(as_of, fetch):
+    official_error = None
+    try:
+        payload = fetch(NASDAQ_OFFICIAL, data={
+            'id': 'XNDX',
+            'startDate': '1999-03-04',
+            'endDate': as_of.isoformat(),
+            'timeOfDay': 'EOD',
+        })
+        return nasdaq_official_csv(payload)
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        official_error = error
+    try:
+        return fetch(NASDAQ)
+    except (ValueError, KeyError, TypeError, OSError) as fred_error:
+        raise RuntimeError(
+            f'纳斯达克100总回报指数获取失败：'
+            f'Nasdaq官方（{NASDAQ_OFFICIAL}）{official_error}；'
+            f'FRED备用（{NASDAQ}）{fred_error}'
+        ) from fred_error
+
+
 def load_benchmarks(snapshot, as_of, fetch, shared_dir=None):
     end = int(datetime.combine(as_of + timedelta(days=1), time(), tzinfo=timezone.utc).timestamp())
     last_sp500_error = None
@@ -150,10 +186,7 @@ def load_benchmarks(snapshot, as_of, fetch, shared_dir=None):
         ) from last_sp500_error
     (snapshot / 'SP500TR.json').write_text(sp500, encoding='utf-8')
 
-    try:
-        nasdaq_csv = fetch(NASDAQ)
-    except (ValueError, KeyError, TypeError, OSError) as error:
-        raise RuntimeError(f'纳斯达克100总回报指数（{NASDAQ}）获取失败：{error}') from error
+    nasdaq_csv = fetch_nasdaq_csv(as_of, fetch)
     (snapshot / 'NASDAQXNDX.csv').write_text(nasdaq_csv, encoding='utf-8')
 
     ecb_xml = read_shared_source(shared_dir, 'ecb_fx.xml', expected_date=as_of)

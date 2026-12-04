@@ -218,10 +218,41 @@ class PagesTest(TestCase):
 
         self.assertEqual([timeout for _, timeout in observed], [60, 60, 60, 60, 20])
 
+    def test_fetch_nasdaq_csv_uses_official_primary_and_fred_fallback(self):
+        official_payload = json.dumps({
+            'aaData': [
+                {'TimeStamp': '2026-12-04T00:00:00', 'Value': None},
+                {'TimeStamp': '2026-12-03T00:00:00', 'Value': 33780.36},
+                {'TimeStamp': '2026-12-02T00:00:00', 'Value': 33479.89},
+            ]
+        })
+
+        def primary_fetch(url, *, binary=False, data=None):
+            if url == analytics.NASDAQ_OFFICIAL and data and data.get('id') == 'XNDX':
+                return official_payload
+            raise AssertionError(f'unexpected url: {url}')
+
+        csv_text = analytics.fetch_nasdaq_csv(date(2026, 12, 4), primary_fetch)
+        self.assertEqual(
+            csv_text,
+            'observation_date,NASDAQXNDX\n2026-12-02,33479.89\n2026-12-03,33780.36\n',
+        )
+
+        def fallback_fetch(url, *, binary=False, data=None):
+            if url == analytics.NASDAQ_OFFICIAL:
+                raise TimeoutError('official timeout')
+            if url == analytics.NASDAQ:
+                return 'observation_date,NASDAQXNDX\n2026-12-03,33780.36\n'
+            raise AssertionError(f'unexpected url: {url}')
+
+        self.assertIn('33780.36', analytics.fetch_nasdaq_csv(date(2026, 12, 4), fallback_fetch))
+
     def test_load_benchmarks_error_includes_source_name_and_url(self):
-        def fake_fetch(url, *, binary=False):
+        def fake_fetch(url, *, binary=False, data=None):
             if 'SP500TR' in url:
                 return '{}'
+            if url == analytics.NASDAQ_OFFICIAL:
+                raise TimeoutError('official timed out')
             if 'NASDAQXNDX' in url:
                 raise TimeoutError('The read operation timed out')
             raise AssertionError(f'unexpected url: {url}')
@@ -231,6 +262,7 @@ class PagesTest(TestCase):
                 analytics.load_benchmarks(Path(temp), date(2026, 12, 4), fake_fetch)
         message = str(context.exception)
         self.assertIn('纳斯达克100总回报指数', message)
+        self.assertIn(analytics.NASDAQ_OFFICIAL, message)
         self.assertIn(analytics.NASDAQ, message)
         self.assertIn('The read operation timed out', message)
 

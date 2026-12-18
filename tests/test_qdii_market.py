@@ -1,3 +1,4 @@
+import errno
 import importlib.util
 import io
 import json
@@ -450,6 +451,29 @@ class QdiiMarketTest(unittest.TestCase):
                         '--distinguish-timeouts',
                     ]):
                         self.assertEqual(market.main(), expected)
+
+    def test_download_classifies_network_unreachable_as_upstream_timeout(self):
+        cfg = {'attempts': 1, 'timeout_seconds': 1, 'retry_delay_seconds': 0,
+               'workers': 1, 'min_request_interval_seconds': 0}
+        with tempfile.TemporaryDirectory() as d:
+            archive = Path(d)
+            for err_no, msg in [
+                (errno.ENETUNREACH, 'Network is unreachable'),
+                (errno.EHOSTUNREACH, 'No route to host'),
+            ]:
+                with self.subTest(errno=err_no), patch.object(
+                    market, 'urlopen', side_effect=URLError(OSError(err_no, msg)),
+                ):
+                    with self.assertRaises(market.UpstreamTimeout):
+                        market.download('https://fundf10.eastmoney.com/fhsp_511580.html',
+                                        archive, '511580_dividends.html', cfg)
+            with patch.object(
+                market, 'urlopen', side_effect=URLError(OSError(errno.ECONNREFUSED, 'Connection refused')),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    market.download('https://fundf10.eastmoney.com/fhsp_511580.html',
+                                    archive, '511580_dividends.html', cfg)
+                self.assertNotIsInstance(ctx.exception, market.UpstreamTimeout)
 
     def test_profile_uses_full_name_to_exclude_unlisted_funds(self):
         row = ['160213', '', '国泰纳斯达克100指数', '指数型-海外股票']

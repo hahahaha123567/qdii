@@ -7,6 +7,7 @@ import bisect
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from enum import IntEnum
+import errno
 import fcntl
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -163,11 +164,15 @@ def download(url, archive, name, cfg, encoding="utf-8-sig"):
             try:
                 with urlopen(request, timeout=cfg['timeout_seconds']) as response:
                     payload = response.read()
-            except (TimeoutError, URLError) as exc:
+            except OSError as exc:
                 if isinstance(exc, HTTPError):
                     timed_out = exc.code in (408, 504)
                 else:
-                    timed_out = isinstance(getattr(exc, 'reason', exc), TimeoutError)
+                    reason = getattr(exc, 'reason', exc)
+                    timed_out = (
+                        isinstance(reason, TimeoutError)
+                        or getattr(reason, 'errno', None) in (errno.ENETUNREACH, errno.EHOSTUNREACH)
+                    )
                 if timed_out:
                     raise UpstreamTimeout(f'{name}: {exc}') from exc
                 raise
@@ -992,7 +997,7 @@ def main():
     update_cmd = commands.add_parser('update')
     update_cmd.add_argument('--full-history', action='store_true', help='重新请求全部历史价格，跳过当日缓存')
     update_cmd.add_argument('--market-date', type=date.fromisoformat, help='指定已结束的中美市场交易日期')
-    update_cmd.add_argument('--distinguish-timeouts', action='store_true', help='仅第三方请求超时时返回退出码 75')
+    update_cmd.add_argument('--distinguish-timeouts', action='store_true', help='仅第三方请求超时或网络不可达时返回退出码 75')
     commands.add_parser('daily-market-date', help='前一日任一市场开市时输出日期，双休市时留空')
     serve = commands.add_parser('serve')
     serve.add_argument('--port', type=int, default=8765)

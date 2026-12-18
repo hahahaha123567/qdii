@@ -118,7 +118,7 @@ jobs:
           exit 1
       - name: Warn and skip publishing on upstream timeout
         if: steps.update.outputs.upstream_timeout == 'true'
-        run: echo '::warning::第三方查询重试后仍超时。已保存采集状态和原始响应，本次跳过发布。'
+        run: echo '::warning::第三方查询重试后仍超时或网络不可达。已保存采集状态和原始响应，本次跳过发布。'
       - name: Restore parsed fund holdings
         id: holdings-cache
         if: steps.restore.outcome == 'success' && steps.update.outputs.upstream_timeout != 'true'

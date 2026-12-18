@@ -11,15 +11,18 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
-from zoneinfo import ZoneInfo
 
 if __package__:
     from .refresh_analytics import Disclosure, refresh_rows
-    from .shared_data import CATALOG_URL, parse_fund_catalog, read_shared_source, save_shared_source
+    from .shared_data import (
+        CATALOG_URL, SHANGHAI, parse_fund_catalog, read_shared_source, save_shared_source, write_text_atomic,
+    )
     from .update_similarity import BENCHMARKS, CANDIDATE_COLUMNS
 else:
     from refresh_analytics import Disclosure, refresh_rows
-    from shared_data import CATALOG_URL, parse_fund_catalog, read_shared_source, save_shared_source
+    from shared_data import (
+        CATALOG_URL, SHANGHAI, parse_fund_catalog, read_shared_source, save_shared_source, write_text_atomic,
+    )
     from update_similarity import BENCHMARKS, CANDIDATE_COLUMNS
 
 DIRECTORY = CATALOG_URL
@@ -27,7 +30,6 @@ MARKET = 'https://fund.eastmoney.com/Data/Fund_JJJZ_Data.aspx?t=8&page=1,50000'
 MARKET_FUND = ('https://fundmobapi.eastmoney.com/FundMApi/FundRateInfo.ashx'
                '?FCODE={code}&deviceid=1&plat=Android&product=EFund&version=6.5.5')
 ANT = 'https://www.fund123.cn/matiaria?fundCode={code}'
-SHANGHAI = ZoneInfo('Asia/Shanghai')
 CODE = re.compile(r'\x60(\d{6})\x60')
 CANDIDATE_SECTIONS = ('标普 500 候选', '纳斯达克 100 候选', '新增美股候选')
 INDUSTRIES = ('房地产', '石油', '消费', '医疗')
@@ -422,11 +424,10 @@ def main():
             encoding='utf-8',
         )
     if args.holdings_cache:
-        args.holdings_cache.parent.mkdir(parents=True, exist_ok=True)
-        temporary = args.holdings_cache.with_suffix('.tmp')
-        temporary.write_text(json.dumps({code: asdict(item) for code, item in updated.items()},
-                                        ensure_ascii=False, sort_keys=True), encoding='utf-8')
-        temporary.replace(args.holdings_cache)
+        write_text_atomic(
+            args.holdings_cache,
+            json.dumps({code: asdict(item) for code, item in updated.items()}, ensure_ascii=False, sort_keys=True),
+        )
 
 
 if __name__ == '__main__':

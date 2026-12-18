@@ -6,15 +6,17 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
 if __package__:
     from .shared_data import ECB_FX_URL, read_shared_source, save_shared_source
-    from .update_similarity import BENCHMARKS, benchmark_histories, fund_comparison, nav_history, report_identity
+    from .update_similarity import (
+        BENCHMARKS, fund_comparison, parse_benchmark_histories, parse_nav_history, report_identity,
+    )
 else:
     from shared_data import ECB_FX_URL, read_shared_source, save_shared_source
-    from update_similarity import BENCHMARKS, benchmark_histories, fund_comparison, nav_history, report_identity
+    from update_similarity import (
+        BENCHMARKS, fund_comparison, parse_benchmark_histories, parse_nav_history, report_identity,
+    )
 
 ANNOUNCEMENTS = ('https://api.fund.eastmoney.com/f10/JJGG?fundcode={code}'
                  '&pageIndex=1&pageSize=20&type=3')
@@ -168,7 +170,7 @@ def fetch_nasdaq_csv(as_of, fetch):
         ) from fred_error
 
 
-def load_benchmarks(snapshot, as_of, fetch, shared_dir=None):
+def load_benchmarks(as_of, fetch, shared_dir=None):
     end = int(datetime.combine(as_of + timedelta(days=1), time(), tzinfo=timezone.utc).timestamp())
     last_sp500_error = None
     last_sp500_url = None
@@ -184,10 +186,8 @@ def load_benchmarks(snapshot, as_of, fetch, shared_dir=None):
         raise RuntimeError(
             f'标普500总回报指数（{last_sp500_url}）获取失败：{last_sp500_error}'
         ) from last_sp500_error
-    (snapshot / 'SP500TR.json').write_text(sp500, encoding='utf-8')
 
     nasdaq_csv = fetch_nasdaq_csv(as_of, fetch)
-    (snapshot / 'NASDAQXNDX.csv').write_text(nasdaq_csv, encoding='utf-8')
 
     ecb_xml = read_shared_source(shared_dir, 'ecb_fx.xml', expected_date=as_of)
     if ecb_xml is None:
@@ -196,10 +196,9 @@ def load_benchmarks(snapshot, as_of, fetch, shared_dir=None):
         except (ValueError, KeyError, TypeError, OSError) as error:
             raise RuntimeError(f'欧洲央行参考汇率（{ECB}）获取失败：{error}') from error
         save_shared_source(shared_dir, 'ecb_fx.xml', ecb_xml, as_of)
-    (snapshot / 'ecb_fx.xml').write_text(ecb_xml, encoding='utf-8')
 
     try:
-        history = benchmark_histories(snapshot)
+        history = parse_benchmark_histories(sp500, nasdaq_csv, ecb_xml)
     except (ValueError, KeyError, TypeError, OSError) as error:
         raise RuntimeError(f'基准数据解析失败（SP500TR / NASDAQXNDX / ECB）：{error}') from error
     benchmarks = {symbol: prices for symbol, (prices, _) in history.items()}
@@ -219,12 +218,11 @@ def refresh_rows(groups, candidate_sections, as_of, fetch, workers, previous, sh
     disclosure_count = 0
     performance_count = 0
     candidate_count = sum(section in candidate_sections for section, _ in jobs)
-    with TemporaryDirectory() as temporary, ThreadPoolExecutor(max_workers=workers) as pool:
-        snapshot = Path(temporary)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         market = None
         if candidate_count:
             try:
-                market = load_benchmarks(snapshot, as_of, fetch, shared_dir=shared_dir)
+                market = load_benchmarks(as_of, fetch, shared_dir=shared_dir)
             except (ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
                 print(f'基准数据获取失败，将跳过净值跟踪指标与收益图并继续后续流程：{error}', file=sys.stderr)
 
@@ -257,11 +255,11 @@ def refresh_rows(groups, candidate_sections, as_of, fetch, workers, previous, sh
             history = []
             if market is not None:
                 try:
-                    (snapshot / f'{code}.js').write_text(
-                        fetch(NET_VALUES.format(code=code, date=as_of)), encoding='utf-8')
-                    (snapshot / f'{code}-actions.html').write_text(
-                        fetch(FUND_ACTIONS.format(code=code)), encoding='utf-8')
-                    nav = nav_history(snapshot, code)
+                    nav = parse_nav_history(
+                        fetch(NET_VALUES.format(code=code, date=as_of)),
+                        fetch(FUND_ACTIONS.format(code=code)),
+                        code,
+                    )
                     benchmarks, common, calendar = market
                     days = common & nav.keys()
                     if not days:

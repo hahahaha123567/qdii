@@ -257,9 +257,8 @@ class PagesTest(TestCase):
                 raise TimeoutError('The read operation timed out')
             raise AssertionError(f'unexpected url: {url}')
 
-        with TemporaryDirectory() as temp:
-            with self.assertRaises(RuntimeError) as context:
-                analytics.load_benchmarks(Path(temp), date(2026, 12, 4), fake_fetch)
+        with self.assertRaises(RuntimeError) as context:
+            analytics.load_benchmarks(date(2026, 12, 4), fake_fetch)
         message = str(context.exception)
         self.assertIn('纳斯达克100总回报指数', message)
         self.assertIn(analytics.NASDAQ_OFFICIAL, message)
@@ -279,7 +278,7 @@ class PagesTest(TestCase):
             ),
         }
 
-        def fake_fetch(url, *, binary=False):
+        def fake_fetch(url, *, binary=False, data=None):
             if 'SP500TR' in url:
                 raise TimeoutError('The read operation timed out')
             if url == analytics.ANNOUNCEMENTS.format(code='019305'):

@@ -63,27 +63,26 @@ class UnifiedProjectTest(unittest.TestCase):
                 'indicators': {'quote': [{'close': [12000.0]}]},
             }]}
         })
-        nasdaq_csv = 'observation_date,NASDAQXNDX\n2026-12-03,24000.0\n'
+        nasdaq_json = json.dumps({'aaData': [{'TimeStamp': '2026-12-03T00:00:00', 'Value': 24000.0}]})
         requested = []
 
-        def fake_fetch(url, *, binary=False):
+        def fake_fetch(url, *, binary=False, data=None):
             requested.append(url)
             if 'SP500TR' in url:
                 return sp500_json
-            if 'NASDAQXNDX' in url:
-                return nasdaq_csv
-            raise AssertionError(f'不应重复请求共用 ECB 汇率: {url}')
+            if url == refresh_analytics.NASDAQ_OFFICIAL and data and data.get('id') == 'XNDX':
+                return nasdaq_json
+            raise AssertionError(f'不应重复请求共用 ECB 汇率或意外端点: {url}')
 
         with tempfile.TemporaryDirectory() as tmp:
             shared_dir = Path(tmp) / 'shared'
-            snapshot = Path(tmp) / 'snap'
-            snapshot.mkdir()
             shared_data.save_shared_source(shared_dir, 'ecb_fx.xml', ecb_xml, today)
             benchmarks, available, _ = refresh_analytics.load_benchmarks(
-                snapshot, today, fake_fetch, shared_dir=shared_dir
+                today, fake_fetch, shared_dir=shared_dir
             )
             self.assertIn(date(2026, 12, 3), available)
             self.assertAlmostEqual(benchmarks['SP500TR'][date(2026, 12, 3)], 12000.0 * (7.60 / 1.05))
+            self.assertIn(refresh_analytics.NASDAQ_OFFICIAL, requested)
             self.assertFalse(any('ecb.europa.eu' in url for url in requested))
 
     def test_unified_site_build_outputs_both_pages_with_switcher(self):

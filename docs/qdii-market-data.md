@@ -24,7 +24,7 @@
 
 非交易日沿用对应市场上个交易日的数据及实际日期。默认按各市场当地日期判断。GitHub 早晨的任务将对应的前一交易日期通过 `update --market-date` 传入，分别判断 A 股和美股开市情况，并以该日期为收盘日线的截止日期。两个市场独立执行。周末及交易所公布的节假日均跳过，调休周末不视为 A 股交易日。美股提前收盘日仍为交易日。
 
-日历维护在 `config/qdii_trading_calendar.json`，目前覆盖2026年，来源为[上交所年度休市公告](https://www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml)与[NYSE休市日历](https://www.nyse.com/trade/hours-calendars)。新年度运行前须补充对应年份；未覆盖年份明确报错，不按普通工作日猜测。无需新增依赖或在休市日联网查询日历。
+日历维护在 `config/qdii_trading_calendar.json`，覆盖 2026 和 2027 年。2026 年 A 股按[上交所年度休市公告](https://www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml)，2027 年暂按[国务院办公厅节假日通知](https://chinajob.mohrss.gov.cn/h5/c/2026-11-09/635850.shtml)，待上交所公告后复核；周末调休工作日不计为交易日。美股按 [NYSE 休市日历](https://www.nyse.com/trade/hours-calendars)，提前收盘仍计为交易日。新年度运行前须补充对应年份；未覆盖年份明确报错，不按普通工作日猜测。无需新增依赖或在休市日联网查询日历。
 
 每日20:30任务仍会唤醒，但休市市场在任何请求、原始归档及快照写入前返回，记录跳过日志，不覆盖最近成功状态。此规则同样适用于手动 `update`（包括 `--full-history`）、`update-sizes` 和 `update-references`。网页“重新读取”继续只读取本地数据，保留实际行情日期；美股尚未收盘时参考收益按已有最近完整日线展示。
 

@@ -1,4 +1,5 @@
 """验证云端状态恢复到子路径静态站点的完整流程"""
+from contextlib import closing
 import importlib.util
 import json
 from pathlib import Path
@@ -75,7 +76,7 @@ class SiteTest(unittest.TestCase):
             root = Path(first)
             with patch.object(site, 'ROOT', root):
                 site.restore(ROOT / 'seed/state.tar.gz')
-                with sqlite3.connect(root / 'data/processed/qdii/market.sqlite3') as conn:
+                with closing(sqlite3.connect(root / 'data/processed/qdii/market.sqlite3')) as conn:
                     prior_navs = {
                         code: [r[0] for r in conn.execute('SELECT date FROM navs WHERE code=? ORDER BY date', (code,))]
                         for code in market.MONEY_NAVS

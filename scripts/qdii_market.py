@@ -20,7 +20,6 @@ import subprocess
 import sys
 import time
 import threading
-import xml.etree.ElementTree as ET
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
@@ -31,12 +30,19 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 if __package__:
-    from .shared_data import CATALOG_URL, ECB_FX_URL, parse_ecb_fx_rates, parse_fund_catalog, save_shared_source
+    from .shared_data import (
+        CATALOG_URL, ECB_FX_URL, SHANGHAI, convert_usd_to_cny, parse_ecb_fx_rates,
+        parse_fund_catalog, parse_net_worth_trend, parse_yahoo_chart, positive,
+        save_shared_source, write_text_atomic,
+    )
 else:
-    from shared_data import CATALOG_URL, ECB_FX_URL, parse_ecb_fx_rates, parse_fund_catalog, save_shared_source
+    from shared_data import (
+        CATALOG_URL, ECB_FX_URL, SHANGHAI, convert_usd_to_cny, parse_ecb_fx_rates,
+        parse_fund_catalog, parse_net_worth_trend, parse_yahoo_chart, positive,
+        save_shared_source, write_text_atomic,
+    )
 
 ROOT = Path(__file__).resolve().parents[1]
-SHANGHAI = ZoneInfo('Asia/Shanghai')
 PRICE_URL = 'https://push2his.eastmoney.com/api/qt/stock/kline/get'
 DEFENSIVE_GROUP = '防守资产'
 DEFENSIVE_FUNDS = (
@@ -145,11 +151,13 @@ def download(url, archive, name, cfg, encoding="utf-8-sig"):
     for attempt in range(cfg['attempts']):
         try:
             host = urlsplit(url).hostname
+            interval = cfg.get('min_request_interval_seconds', 1)
             with REQUEST_LOCK:
-                delay = cfg.get('min_request_interval_seconds', 1) - (time.monotonic() - LAST_REQUEST.get(host, 0))
-                if delay > 0:
-                    time.sleep(delay)
-                LAST_REQUEST[host] = time.monotonic()
+                current = time.monotonic()
+                scheduled = max(current, LAST_REQUEST.get(host, 0) + interval)
+                LAST_REQUEST[host] = scheduled
+            if scheduled > current:
+                time.sleep(scheduled - current)
             request = Request(url, headers={
                 'User-Agent': 'Mozilla/5.0', 'Referer': 'https://fund.eastmoney.com/'})
             try:
@@ -207,11 +215,10 @@ def profile_fund(row, archive, cfg):
                 market=1 if code.startswith('5') else 0, benchmark=benchmark)
 
 
-def discover(archive, cfg):
+def discover(archive, cfg, shared_dir=None):
     source = download(CATALOG_URL, archive, 'fund_catalog.js', cfg)
     catalog = parse_fund_catalog(source)
-    if len(archive.parts) >= 4 and archive.parts[-4:-1] == ('raw', 'market', 'qdii'):
-        save_shared_source(archive.parents[3] / 'data/shared', 'fund_catalog.js', source)
+    save_shared_source(shared_dir, 'fund_catalog.js', source)
     candidates = [row for row in catalog
                   if re.search('标普|纳斯达克|纳指', row[2])
                   and re.search('海外|QDII', row[3], re.I)
@@ -227,29 +234,13 @@ def discover(archive, cfg):
     return sorted([*funds, *DEFENSIVE_FUNDS], key=lambda row: row['code'])
 
 
-def positive(value):
-    number = float(value)
-    if not math.isfinite(number) or number <= 0:
-        raise ValueError(f'非正有限价格或净值: {value}')
-    return number
-
-
 def valid_date(value):
     datetime.strptime(value, '%Y-%m-%d')
     return value
 
 
 def parse_nav(source):
-    match = re.search(r'var\s+Data_netWorthTrend\s*=\s*(\[.*?\])\s*;', source, re.S)
-    if not match:
-        raise ValueError('未找到单位净值序列 Data_netWorthTrend')
-    rows = {}
-    for item in json.loads(match[1]):
-        day = datetime.fromtimestamp(item['x'] / 1000, SHANGHAI).date().isoformat()
-        rows[day] = positive(item['y'])
-    if not rows:
-        raise ValueError('单位净值序列为空')
-    return sorted(rows.items())
+    return [(day.isoformat(), nav) for day, nav in parse_net_worth_trend(source)]
 
 
 def net_worth_events(source):
@@ -508,7 +499,8 @@ def store_ohlc(db, candles, code, run):
     return db.total_changes - before
 
 
-def backfill_ohlc(root):
+@contextmanager
+def update_lock(root):
     folder = root / 'data/processed/qdii'
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / 'update.lock').open('w') as lock:
@@ -516,16 +508,20 @@ def backfill_ohlc(root):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise RuntimeError('已有 QDII 更新运行中') from exc
-        with connect(root) as db:
-            batches = db.execute('''SELECT DISTINCT p.code,p.source_run FROM prices p
-                JOIN funds f ON p.code=f.code WHERE f.active=1
-                AND (p.open IS NULL OR p.high IS NULL OR p.low IS NULL)''').fetchall()
-            count = 0
-            for batch in batches:
-                archive = root / 'raw/market/qdii' / batch['source_run']
-                candles = archive_ohlc(archive, batch['code'])
-                count += store_ohlc(db, candles, batch['code'], batch['source_run'])
-            return count
+        yield
+
+
+def backfill_ohlc(root):
+    with update_lock(root), connect(root) as db:
+        batches = db.execute('''SELECT DISTINCT p.code,p.source_run FROM prices p
+            JOIN funds f ON p.code=f.code WHERE f.active=1
+            AND (p.open IS NULL OR p.high IS NULL OR p.low IS NULL)''').fetchall()
+        count = 0
+        for batch in batches:
+            archive = root / 'raw/market/qdii' / batch['source_run']
+            candles = archive_ohlc(archive, batch['code'])
+            count += store_ohlc(db, candles, batch['code'], batch['source_run'])
+        return count
 
 
 def historical_price_factor(code, day):
@@ -579,13 +575,7 @@ def update(root, full_history=False, market_date=None):
     cfg = settings(root)
     cfg['_full_history'] = full_history
     cfg['_market_date'] = market_date
-    folder = root / 'data/processed/qdii'
-    folder.mkdir(parents=True, exist_ok=True)
-    with (folder / 'update.lock').open('w') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError('已有 QDII 更新运行中') from exc
+    with update_lock(root):
         return run_update(root, cfg)
 
 
@@ -601,7 +591,7 @@ def run_update(root, cfg):
         cfg['_latest_prices'] = dict(db.execute('SELECT code,MAX(date) FROM prices GROUP BY code').fetchall())
     catalog_error = None
     try:
-        funds = discover(archive, cfg)
+        funds = discover(archive, cfg, shared_dir=root / 'data/shared')
     except Exception as exc:
         catalog_error = str(exc)
         print(f'目录刷新失败: {exc}', file=sys.stderr, flush=True)
@@ -739,10 +729,7 @@ def update_sizes(root, market_date=None):
             result['errors'][code] = str(exc)
             outcome = max(outcome, CollectionResult.from_error(exc))
             print(f'{code} 市值更新失败: {exc}', file=sys.stderr, flush=True)
-    target = root / 'data/processed/qdii/sizes.json'
-    temporary = target.with_suffix('.tmp')
-    temporary.write_text(json.dumps(result, ensure_ascii=False), encoding='utf-8')
-    temporary.replace(target)
+    write_text_atomic(root / 'data/processed/qdii/sizes.json', json.dumps(result, ensure_ascii=False))
     print(f"市值更新: {len(result['funds'])} 成功 / {len(result['errors'])} 失败", flush=True)
     return outcome
 
@@ -754,29 +741,15 @@ REFERENCE_FUNDS = (
 
 
 def parse_reference_chart(source, symbol, currency, market_date=None):
-    payload = json.loads(source)['chart']
-    if payload.get('error') or not payload.get('result'):
-        raise ValueError(f'{symbol}: 境外参考行情为空或错误')
-    result = payload['result'][0]
-    meta = result['meta']
-    if meta['symbol'] != symbol or meta['currency'] != currency:
-        raise ValueError(f'{symbol}: 境外行情代码或币种不匹配')
-    timezone = ZoneInfo(meta['exchangeTimezoneName'])
-    closes = result['indicators']['quote'][0]['close']
-    adjusted = result['indicators'].get('adjclose', [{}])[0].get('adjclose', [])
     rows = []
-    for i, stamp in enumerate(result['timestamp']):
-        day = datetime.fromtimestamp(stamp, timezone).date()
-        if closes[i] is None or (market_date is not None and day > market_date):
-            continue
-        row = dict(date=day.isoformat(), close=positive(closes[i]))
-        if currency == 'USD':
+    for day, close, adjusted in parse_yahoo_chart(
+            source, symbol, currency, require_adjusted=(currency == 'USD'), market_date=market_date):
+        row = dict(date=day.isoformat(), close=close)
+        if adjusted is not None:
             # 总收益直接使用分红及拆分复权价，不再次加分红
-            row['adjusted_close'] = positive(adjusted[i])
+            row['adjusted_close'] = adjusted
         rows.append(row)
-    if not rows:
-        raise ValueError(f'{symbol}: 无有效日线')
-    return sorted(rows, key=lambda row: row['date'])
+    return rows
 
 
 def parse_ecb_fx(source):
@@ -784,19 +757,12 @@ def parse_ecb_fx(source):
 
 
 def reference_history(prices, fx):
-    rates = {r['date']: r['close'] for r in fx}
-    dates = sorted(rates)
-    rows = []
-    for row in prices:
-        index = bisect.bisect_right(dates, row['date']) - 1
-        if index < 0:
-            continue
-        fx_date = dates[index]
-        if (datetime.fromisoformat(row['date']) - datetime.fromisoformat(fx_date)).days > 7:
-            continue
-        rows.append(dict(date=row['date'], close=row['adjusted_close'] * rates[fx_date],
-                         fx_date=fx_date, usd_cny=rates[fx_date]))
-    return rows
+    rates = {date.fromisoformat(r['date']): r['close'] for r in fx}
+    series = ((date.fromisoformat(r['date']), r['adjusted_close']) for r in prices)
+    return [
+        dict(date=day.isoformat(), close=cny, fx_date=fx_date.isoformat(), usd_cny=rate)
+        for day, cny, fx_date, rate in convert_usd_to_cny(series, rates)
+    ]
 
 
 def update_references(root, market_date=None):
@@ -833,11 +799,8 @@ def update_references(root, market_date=None):
             print(f"{fund['code']} 境外参考更新失败: {exc}", file=sys.stderr, flush=True)
         item['source_run'] = archive.name
         result['funds'].append(item)
-    target = root / 'data/processed/qdii/references.json'
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_suffix('.tmp')
-    temporary.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False), encoding='utf-8')
-    temporary.replace(target)
+    write_text_atomic(root / 'data/processed/qdii/references.json',
+                      json.dumps(result, ensure_ascii=False, allow_nan=False))
     print('境外参考更新: ' + ('部分或全部失败，详见 references.json' if outcome else 'VOO / QQQ 美元与人民币完成'), flush=True)
     return outcome
 
@@ -867,13 +830,17 @@ def read_data(root):
             item = dict(fund)
             item['market_size'] = sizes_by_code.get(fund['code'])
             item['market_size_error'] = sizes.get('errors', {}).get(fund['code'])
-            prices = [tuple(row) for row in db.execute(
-                'SELECT date,close,turnover FROM prices WHERE code=? ORDER BY date', (fund['code'],))]
-            navs = [tuple(row) for row in db.execute(
-                'SELECT date,nav FROM navs WHERE code=? ORDER BY date', (fund['code'],))]
+            price_rows = [dict(row) for row in db.execute(
+                'SELECT date,close,turnover,open,high,low,price_source,source_run,first_seen_at,last_seen_at '
+                'FROM prices WHERE code=? ORDER BY date', (fund['code'],))]
+            prices = [(row['date'], row['close'], row['turnover']) for row in price_rows]
+            provenance = {row['date']: {k: row[k] for k in (
+                'open', 'high', 'low', 'price_source', 'source_run', 'first_seen_at', 'last_seen_at')}
+                for row in price_rows}
             item['nav_history'] = [dict(row) for row in db.execute(
                 'SELECT date,nav,first_seen_at,last_seen_at,source_run FROM navs WHERE code=? ORDER BY date',
                 (fund['code'],))]
+            navs = [(row['date'], row['nav']) for row in item['nav_history']]
             nav_meta = {row['date']: row for row in item['nav_history']}
             item['distributions'] = []
             item['distribution_error'] = None
@@ -902,10 +869,6 @@ def read_data(root):
             for row in item['history']:
                 row['nav_source_run'] = nav_meta.get(row['date'], {}).get('source_run')
                 row['nav_first_seen_at'] = nav_meta.get(row['date'], {}).get('first_seen_at')
-            provenance = {row['date']: dict(row) for row in db.execute(
-                'SELECT date,open,high,low,price_source,source_run,first_seen_at,last_seen_at FROM prices WHERE code=?',
-                (fund['code'],))}
-            for row in item['history']:
                 row.update(provenance.get(row['date'], {}))
             item['latest_nav_date'] = navs[-1][0] if navs else None
             item['latest_nav'] = navs[-1][1] if navs else None
@@ -925,23 +888,29 @@ def read_data(root):
         db.close()
 
 
+SERVER_ASSETS = {
+    '/': ('index.html', 'text/html; charset=utf-8'),
+    '/index.html': ('index.html', 'text/html; charset=utf-8'),
+    '/favicon.svg': ('favicon.svg', 'image/svg+xml'),
+    '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
+    '/charts.mjs': ('charts.mjs', 'text/javascript; charset=utf-8'),
+    '/scores.mjs': ('scores.mjs', 'text/javascript; charset=utf-8'),
+    '/style.css': ('style.css', 'text/css; charset=utf-8'),
+}
+FUND_SERVER_ASSETS = {
+    '/fund/': ('index.html', 'text/html; charset=utf-8'),
+    '/fund/index.html': ('index.html', 'text/html; charset=utf-8'),
+    '/fund/style.css': ('style.css', 'text/css; charset=utf-8'),
+    '/fund/table-columns.js': ('table-columns.js', 'text/javascript; charset=utf-8'),
+    '/fund/return-charts.js': ('return-charts.js', 'text/javascript; charset=utf-8'),
+    '/fund/returns-data.js': ('returns-data.js', 'text/javascript; charset=utf-8'),
+}
+
+
 def make_server(root, port):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             path = urlsplit(self.path).path
-            assets = {'/': ('index.html', 'text/html; charset=utf-8'),
-                      '/index.html': ('index.html', 'text/html; charset=utf-8'),
-                      '/favicon.svg': ('favicon.svg', 'image/svg+xml'),
-                      '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
-                      '/charts.mjs': ('charts.mjs', 'text/javascript; charset=utf-8'),
-                      '/scores.mjs': ('scores.mjs', 'text/javascript; charset=utf-8'),
-                      '/style.css': ('style.css', 'text/css; charset=utf-8')}
-            fund_assets = {'/fund/': ('index.html', 'text/html; charset=utf-8'),
-                           '/fund/index.html': ('index.html', 'text/html; charset=utf-8'),
-                           '/fund/style.css': ('style.css', 'text/css; charset=utf-8'),
-                           '/fund/table-columns.js': ('table-columns.js', 'text/javascript; charset=utf-8'),
-                           '/fund/return-charts.js': ('return-charts.js', 'text/javascript; charset=utf-8'),
-                           '/fund/returns-data.js': ('returns-data.js', 'text/javascript; charset=utf-8')}
             if path == '/fund':
                 self.send_response(301)
                 self.send_header('Location', '/fund/')
@@ -950,11 +919,11 @@ def make_server(root, port):
             if path in ('/api/data', '/market.json'):
                 payload = json.dumps(read_data(root), ensure_ascii=False, allow_nan=False).encode()
                 content_type = 'application/json; charset=utf-8'
-            elif path in assets:
-                name, content_type = assets[path]
+            elif path in SERVER_ASSETS:
+                name, content_type = SERVER_ASSETS[path]
                 payload = (ROOT / 'web/qdii' / name).read_bytes()
-            elif path in fund_assets:
-                name, content_type = fund_assets[path]
+            elif path in FUND_SERVER_ASSETS:
+                name, content_type = FUND_SERVER_ASSETS[path]
                 target = root / 'dist/fund' / name
                 if not target.exists():
                     self.send_error(404)
@@ -975,61 +944,45 @@ def make_server(root, port):
     return ThreadingHTTPServer(('127.0.0.1', port), Handler)
 
 
-def install_schedule(root):
+def _install_launch_agent(root, label, program_args, log_prefix, extra):
     if sys.platform != 'darwin':
         raise RuntimeError('自动安装仅支持 macOS；其他系统请按文档配置定时任务')
-    directory = Path.home() / 'Library/LaunchAgents'
-    directory.mkdir(parents=True, exist_ok=True)
-    logs = root / 'data/processed/qdii'
-    logs.mkdir(parents=True, exist_ok=True)
-    label = 'local.finance.qdii-update'
-    plist = dict(Label=label,
-                 ProgramArguments=[sys.executable, str(ROOT / 'scripts/qdii_market.py'),
-                                   '--root', str(root), 'update'],
-                 WorkingDirectory=str(root),
-                 StartCalendarInterval=dict(Hour=20, Minute=30),
-                 StandardOutPath=str(logs / 'update.log'),
-                 StandardErrorPath=str(logs / 'update-error.log'))
-    target = directory / f'{label}.plist'
-    if target.exists() and plistlib.loads(target.read_bytes()) == plist:
-        print(f'定时配置已存在: {target}')
-    else:
-        import os
-        domain = f'gui/{os.getuid()}'
-        if target.exists():
-            subprocess.run(['launchctl', 'bootout', domain, str(target)], capture_output=True)
-        target.write_bytes(plistlib.dumps(plist))
-        subprocess.run(['launchctl', 'bootstrap', domain, str(target)], check=True)
-        print(f'已安装每日 20:30 更新: {target}')
-
-
-def install_service(root, port):
-    if sys.platform != 'darwin':
-        raise RuntimeError('后台服务自动安装仅支持 macOS')
     import os
     directory = Path.home() / 'Library/LaunchAgents'
     directory.mkdir(parents=True, exist_ok=True)
     logs = root / 'data/processed/qdii'
     logs.mkdir(parents=True, exist_ok=True)
-    label = 'local.finance.qdii-web'
     target = directory / f'{label}.plist'
-    plist = dict(Label=label,
-                 ProgramArguments=[sys.executable, str(ROOT / 'scripts/qdii_market.py'),
-                                   '--root', str(root), 'serve', '--port', str(port)],
-                 WorkingDirectory=str(root), RunAtLoad=True, KeepAlive=True,
-                 ThrottleInterval=15,
-                 StandardOutPath=str(logs / 'web.log'),
-                 StandardErrorPath=str(logs / 'web-error.log'))
+    plist = dict(Label=label, ProgramArguments=program_args, WorkingDirectory=str(root),
+                 StandardOutPath=str(logs / f'{log_prefix}.log'),
+                 StandardErrorPath=str(logs / f'{log_prefix}-error.log'), **extra)
     domain = f'gui/{os.getuid()}'
-    loaded = subprocess.run(['launchctl', 'print', f'{domain}/{label}'], capture_output=True)
-    if loaded.returncode == 0:
-        if target.exists() and plistlib.loads(target.read_bytes()) == plist:
-            print(f'后台服务已加载: http://127.0.0.1:{port}')
-            return
+    loaded = subprocess.run(['launchctl', 'print', f'{domain}/{label}'], capture_output=True).returncode == 0
+    if loaded and target.exists() and plistlib.loads(target.read_bytes()) == plist:
+        return target, False
+    if loaded:
         subprocess.run(['launchctl', 'bootout', f'{domain}/{label}'], check=True)
     target.write_bytes(plistlib.dumps(plist))
     subprocess.run(['launchctl', 'bootstrap', domain, str(target)], check=True)
-    print(f'已安装后台服务: http://127.0.0.1:{port}')
+    return target, True
+
+
+def install_schedule(root):
+    target, changed = _install_launch_agent(
+        root, 'local.finance.qdii-update',
+        [sys.executable, str(ROOT / 'scripts/qdii_market.py'), '--root', str(root), 'update'],
+        'update', dict(StartCalendarInterval=dict(Hour=20, Minute=30)),
+    )
+    print(f'{"已安装每日 20:30 更新" if changed else "定时配置已存在"}: {target}')
+
+
+def install_service(root, port):
+    _, changed = _install_launch_agent(
+        root, 'local.finance.qdii-web',
+        [sys.executable, str(ROOT / 'scripts/qdii_market.py'), '--root', str(root), 'serve', '--port', str(port)],
+        'web', dict(RunAtLoad=True, KeepAlive=True, ThrottleInterval=15),
+    )
+    print(f'{"已安装后台服务" if changed else "后台服务已加载"}: http://127.0.0.1:{port}')
 
 
 def main():

@@ -38,11 +38,15 @@ class QdiiMarketTest(unittest.TestCase):
             ('CN', '2026-10-10', False), ('US', '2026-11-07', False),
             ('CN', '2026-11-26', True), ('US', '2026-11-26', False),
             ('US', '2026-11-27', True), ('CN', '2026-11-03', True),
+            ('CN', '2027-01-01', False), ('US', '2027-01-01', False),
+            ('CN', '2027-01-31', False), ('CN', '2027-02-05', False),
+            ('CN', '2027-02-15', True), ('US', '2027-02-15', False),
+            ('US', '2027-11-25', False), ('US', '2027-11-26', True),
         ]:
             with self.subTest(venue=venue, day=day):
                 self.assertEqual(market.is_trading_day(venue, date.fromisoformat(day)), expected)
         with self.assertRaisesRegex(ValueError, '交易日历'):
-            market.is_trading_day('CN', date(2027, 1, 4))
+            market.is_trading_day('CN', date(2099, 1, 1))
 
     def test_closed_market_updates_leave_snapshots_and_status_untouched(self):
         clocks = ['2026-11-07T20:30:00+08:00', '2026-06-19T20:30:00+08:00']
@@ -79,6 +83,9 @@ class QdiiMarketTest(unittest.TestCase):
             ('2026-11-09', ''),
             ('2026-11-27', '2026-11-26'),
             ('2026-10-02', '2026-10-01'),
+            ('2027-01-01', '2026-12-31'),
+            ('2027-01-02', ''),
+            ('2027-01-05', '2027-01-04'),
         ]:
             clock = market.datetime.fromisoformat(f'{morning}T07:35:00+08:00')
             output = io.StringIO()
@@ -326,7 +333,8 @@ class QdiiMarketTest(unittest.TestCase):
 
     def test_parsers_reject_empty_and_invalid_data(self):
         for value in ['var Data_netWorthTrend = [];',
-                      'var Data_netWorthTrend = [{"x":0,"y":-1}];']:
+                      'var Data_netWorthTrend = [{"x":0,"y":-1}];',
+                      'var Data_netWorthTrend = [{"x":0,"y":1},{"x":0,"y":2}];']:
             with self.assertRaises(ValueError):
                 market.parse_nav(value)
         with self.assertRaises(ValueError):

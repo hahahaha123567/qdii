@@ -1,20 +1,18 @@
 import argparse
 import calendar
 import csv
-import json
+import io
 import math
 import re
 import statistics
 import subprocess
-from bisect import bisect_right
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 if __package__:
-    from .shared_data import parse_ecb_fx_rates
+    from .shared_data import convert_usd_to_cny, parse_ecb_fx_rates, parse_net_worth_trend, parse_yahoo_chart
 else:
-    from shared_data import parse_ecb_fx_rates
+    from shared_data import convert_usd_to_cny, parse_ecb_fx_rates, parse_net_worth_trend, parse_yahoo_chart
 
 CANDIDATE_COLUMNS = [
     '分类', '基金', '支付宝代码', '日限额（元）', '美国仓位或底层',
@@ -24,26 +22,11 @@ CANDIDATE_COLUMNS = [
 BENCHMARKS = {'SP500TR': '标普 500', 'XNDX': '纳斯达克 100'}
 
 
-def nav_history(snapshot, code):
-    source = (snapshot / f'{code}.js').read_text(encoding='utf-8-sig')
-    if not re.search(r'var\s+fS_code\s*=\s*"' + code + r'"', source):
-        raise ValueError(f'{code} 净值序列代码不匹配')
-    trend = re.search(r'var\s+Data_netWorthTrend\s*=\s*(\[.*?\])\s*;', source, re.S)
-    if not trend:
-        raise ValueError(f'{code} 缺少历史净值')
-    rows = json.loads(trend[1])
-    navs = {}
-    for row in rows:
-        day = datetime.fromtimestamp(row['x'] / 1000, ZoneInfo('Asia/Shanghai')).date()
-        nav = row['y']
-        if day in navs or not nav or nav <= 0:
-            raise ValueError(f'{code} {day} 单位净值无效或重复')
-        navs[day] = nav
-
-    actions = (snapshot / f'{code}-actions.html').read_text(encoding='utf-8-sig')
+def parse_nav_history(source, actions, code):
+    navs = dict(parse_net_worth_trend(source, code=code))
     dividends = re.search(r'除息日</th>.*?<tbody>(.*?)</tbody>', actions, re.S)
     splits = re.search(r'拆分折算日</th>.*?<tbody>(.*?)</tbody>', actions, re.S)
-    if not dividends or not splits or not rows:
+    if not dividends or not splits:
         raise ValueError(f'{code} 缺少净值、分红或份额折算数据')
     if '暂无拆分信息!' not in splits[1]:
         raise ValueError(f'{code} 有份额折算记录，需先核实并复权')
@@ -69,34 +52,34 @@ def nav_history(snapshot, code):
     return history
 
 
-def benchmark_histories(snapshot):
-    rates = {
-        date.fromisoformat(day): rate
-        for day, rate in parse_ecb_fx_rates((snapshot / 'ecb_fx.xml').read_text(encoding='utf-8'))
-    }
-    fx_dates = sorted(rates)
-    chart = json.loads((snapshot / 'SP500TR.json').read_bytes())['chart']['result'][0]
-    meta = chart['meta']
-    if meta['symbol'] != '^SP500TR' or meta['currency'] != 'USD':
-        raise ValueError('标普 500 总回报指数代码或币种不匹配')
-    closes = chart['indicators']['quote'][0]['close']
-    sp500 = {
-        datetime.fromtimestamp(timestamp, ZoneInfo(meta['exchangeTimezoneName'])).date(): close
-        for timestamp, close in zip(chart['timestamp'], closes, strict=True) if close is not None
-    }
-    with (snapshot / 'NASDAQXNDX.csv').open(encoding='utf-8-sig', newline='') as source:
-        nasdaq = {date.fromisoformat(row['observation_date']): float(row['NASDAQXNDX'])
-                  for row in csv.DictReader(source) if row['NASDAQXNDX'] not in ('', '.')}
+def nav_history(snapshot, code):
+    return parse_nav_history(
+        (snapshot / f'{code}.js').read_text(encoding='utf-8-sig'),
+        (snapshot / f'{code}-actions.html').read_text(encoding='utf-8-sig'),
+        code,
+    )
 
-    histories = {}
-    for symbol, prices in [('SP500TR', sp500), ('XNDX', nasdaq)]:
-        history = {}
-        for day, close in prices.items():
-            index = bisect_right(fx_dates, day) - 1
-            if index >= 0 and (day - fx_dates[index]).days <= 7:
-                history[day] = close * rates[fx_dates[index]]
-        histories[symbol] = (history, set(prices))
-    return histories
+
+def parse_benchmark_histories(sp500_json, nasdaq_csv, ecb_xml):
+    rates = {date.fromisoformat(day): rate for day, rate in parse_ecb_fx_rates(ecb_xml)}
+    sp500 = {day: close for day, close, _ in parse_yahoo_chart(sp500_json, '^SP500TR', 'USD')}
+    nasdaq = {
+        date.fromisoformat(row['observation_date']): float(row['NASDAQXNDX'])
+        for row in csv.DictReader(io.StringIO(nasdaq_csv.lstrip('\ufeff')))
+        if row['NASDAQXNDX'] not in ('', '.')
+    }
+    return {
+        symbol: ({day: cny for day, cny, _, _ in convert_usd_to_cny(prices.items(), rates)}, set(prices))
+        for symbol, prices in [('SP500TR', sp500), ('XNDX', nasdaq)]
+    }
+
+
+def benchmark_histories(snapshot):
+    return parse_benchmark_histories(
+        (snapshot / 'SP500TR.json').read_text(encoding='utf-8-sig'),
+        (snapshot / 'NASDAQXNDX.csv').read_text(encoding='utf-8-sig'),
+        (snapshot / 'ecb_fx.xml').read_text(encoding='utf-8'),
+    )
 
 
 def report_details(pdf):

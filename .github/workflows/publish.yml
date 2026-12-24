@@ -130,6 +130,7 @@ jobs:
       - name: Refresh Alipay OTC QDII quotas, holdings and tracking metrics
         id: fund_refresh
         if: steps.restore.outcome == 'success' && steps.update.outputs.upstream_timeout != 'true'
+        continue-on-error: true
         run: |
           python3 scripts/build_pages.py \
             --output "${RUNNER_TEMP}/qdii/report.md" \
@@ -144,11 +145,24 @@ jobs:
           key: ${{ steps.holdings-cache.outputs.cache-primary-key }}
       - name: Build unified static site
         id: build
-        if: steps.fund_refresh.outcome == 'success'
+        if: steps.fund_refresh.outcome == 'success' || steps.fund_refresh.outcome == 'failure'
+        env:
+          FUND_REFRESH_OUTCOME: ${{ steps.fund_refresh.outcome }}
         run: |
-          python scripts/site.py build dist \
-            --fund-report "${RUNNER_TEMP}/qdii/report.md" \
-            --fund-returns "${RUNNER_TEMP}/qdii/returns-data.js"
+          if [[ "$FUND_REFRESH_OUTCOME" == 'success' ]]; then
+            python scripts/site.py build dist \
+              --fund-report "${RUNNER_TEMP}/qdii/report.md" \
+              --fund-returns "${RUNNER_TEMP}/qdii/returns-data.js"
+          else
+            echo '::warning::场外支付宝基金刷新失败，沿用已发布的场外页面，继续发布本次场内数据。'
+            python scripts/site.py build dist
+            pages_url=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq '.html_url')
+            mkdir -p dist/fund
+            for asset in index.html style.css table-columns.js return-charts.js returns-data.js; do
+              curl --fail --silent --show-error --location --retry 2 --max-time 30 \
+                "${pages_url%/}/fund/$asset" --output "dist/fund/$asset"
+            done
+          fi
       - uses: actions/configure-pages@v5
         if: steps.build.outcome == 'success'
       - uses: actions/upload-pages-artifact@v3
